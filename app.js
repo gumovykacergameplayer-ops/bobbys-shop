@@ -34,12 +34,35 @@ function render(){
 }
 $('search').oninput=render;
 function cart(){let total=0;$('cartItems').replaceChildren();for(const [id,q] of basket){const p=products.find(x=>x.id===id);if(!p)continue;total+=q*Number(p.price);const a=el('article',p.name+' · '+money(p.price)+' / ks '),i=el('input','');i.type='number';i.min=1;i.max=100000;i.value=q;i.onchange=()=>{basket.set(id,Math.max(1,Math.min(100000,Math.floor(Number(i.value)||1))));cart()};a.append(i,btn('Odebrat',()=>{basket.delete(id);cart()}));$('cartItems').append(a)}$('total').textContent='Celkem: '+money(total)}
-$('auth').onsubmit=e=>{e.preventDefault();run(async()=>{const f=new FormData(e.target),email=f.get('email'),password=f.get('password');if(e.submitter.value==='signup'){check(await db.auth.signUp({email,password,options:{data:{full_name:f.get('name')},emailRedirectTo:location.origin}}));msg('Registrace odeslána. Pokud je vyžadováno potvrzení, zkontrolujte e-mail.')}else{check(await db.auth.signInWithPassword({email,password}));await session();msg('Přihlášeno')}})};
-async function session(){user=(await db.auth.getSession()).data.session?.user;role=user?check(await db.from('profiles').select('role').eq('id',user.id).single()).role:null;$('session').textContent=user?'Přihlášeno: '+user.email:'';$('auth').hidden=!!user;$('logout').hidden=!user;$('adminNav').hidden=!staff();if(!staff())$('admin').hidden=true}
+$('auth').onsubmit=e=>{e.preventDefault();run(async()=>{
+ const f=new FormData(e.target),email=f.get('email'),password=f.get('password');
+ if(e.submitter?.value==='signup'){
+  const name=f.get('name').trim(),company=f.get('company').trim(),phone=f.get('phone').trim();
+  if(!name)throw Error('Vyplňte jméno a příjmení.');
+  const result=check(await db.auth.signUp({email,password,options:{data:{full_name:name,company_name:company,phone},emailRedirectTo:location.origin}}));
+  if(result.session){await session();await saveProfile(name,company,phone);await session();msg('Registrace dokončena.');}
+  else msg('Registrace odeslána. Po přihlášení zkontrolujte kontaktní údaje v sekci Účet.');
+ }else{check(await db.auth.signInWithPassword({email,password}));await session();msg('Přihlášeno');}
+})};
+async function saveProfile(name,company,phone){
+ if(!user)throw Error('Nejdříve se přihlaste.');
+ if(!name.trim())throw Error('Vyplňte jméno a příjmení.');
+ check(await db.from('profiles').update({full_name:name.trim(),company_name:company.trim(),phone:phone.trim()}).eq('id',user.id).select('id').single());
+}
+async function session(){
+ user=(await db.auth.getSession()).data.session?.user;
+ const profile=user?check(await db.from('profiles').select('role,full_name,company_name,phone').eq('id',user.id).single()):null;
+ role=profile?.role||null;
+ $('session').textContent=user?'Přihlášeno: '+user.email:'';
+ $('auth').hidden=!!user;$('logout').hidden=!user;$('profileForm').hidden=!user;$('adminNav').hidden=!staff();if(!staff())$('admin').hidden=true;
+ const f=$('profileForm').elements;
+ f.name.value=profile?.full_name||'';f.company.value=profile?.company_name||'';f.phone.value=profile?.phone||'';
+}
+$('profileForm').onsubmit=e=>{e.preventDefault();run(async()=>{const f=new FormData(e.target);await saveProfile(f.get('name'),f.get('company'),f.get('phone'));await session();msg('Kontaktní údaje uloženy.');})};
 $('logout').onclick=()=>run(async()=>{check(await db.auth.signOut());await session();await page('catalog')});
 $('checkout').onsubmit=e=>{e.preventDefault();run(async()=>{if(!user)throw Error('Nejdříve se přihlaste.');if(!basket.size)throw Error('Košík je prázdný.');const f=new FormData(e.target);check(await db.rpc('create_order',{p_items:[...basket].map(([product_id,quantity])=>({product_id,quantity})),p_delivery_address:f.get('address'),p_note:f.get('note')}));basket.clear();cart();await page('orders');msg('Objednávka byla přijata.')})};
 const statuses={pending:'Čeká',accepted:'Přijato',preparing:'Připravuje se',ready:'Připraveno',delivered:'Doručeno',cancelled:'Zrušeno'};
-async function orders(){$('orderList').replaceChildren();if(!user){$('orderList').append(el('p','Přihlaste se.'));return}const rows=check(await db.from('orders').select('*,order_items(*)').order('created_at',{ascending:false}));for(const o of rows){const a=el('article','');a.append(el('h3',statuses[o.status]+' · '+money(o.total_price)),el('p',o.delivery_address+' '+o.note));for(const i of o.order_items)a.append(el('p',i.product_name+' × '+i.quantity+' · '+money(i.subtotal)));if(staff()){const s=el('select','');for(const [k,v] of Object.entries(statuses)){const opt=el('option',v);opt.value=k;s.append(opt)}s.value=o.status;a.append(s,btn('Uložit stav',async()=>{check(await db.from('orders').update({status:s.value}).eq('id',o.id));await orders()}))}$('orderList').append(a)}if(!rows.length)$('orderList').append(el('p','Žádné objednávky.'))}
+async function orders(){$('orderList').replaceChildren();if(!user){$('orderList').append(el('p','Přihlaste se.'));return}const rows=check(await db.from('orders').select('*,order_items(*)').order('created_at',{ascending:false}));const customers=new Map();let customerError=false;if(rows.length){const result=await db.rpc('get_order_customers');if(result.error){customerError=true;}else{for(const c of result.data||[])customers.set(c.customer_id,c);}}for(const o of rows){const a=el('article',''),c=customers.get(o.customer_id);a.append(el('h3',(c?.company_name?c.company_name+' · ':'')+statuses[o.status]+' · '+money(o.total_price)),el('p','Zákazník: '+(c?.full_name||'Neuvedeno')),el('p','Podnik: '+(c?.company_name||'Neuvedeno')),el('p','Telefon: '+(c?.phone||'Neuvedeno')),el('p','Doručení: '+(o.delivery_address||'Neuvedeno')));if(o.note)a.append(el('p','Poznámka: '+o.note));for(const i of o.order_items)a.append(el('p',i.product_name+' × '+i.quantity+' · '+money(i.subtotal)));if(staff()){const s=el('select','');for(const [k,v] of Object.entries(statuses)){const opt=el('option',v);opt.value=k;s.append(opt)}s.value=o.status;a.append(s,btn('Uložit stav',async()=>{check(await db.from('orders').update({status:s.value}).eq('id',o.id));await orders()}))}$('orderList').append(a)}if(!rows.length)$('orderList').append(el('p','Žádné objednávky.'));if(customerError)msg('Kontaktní údaje se nepodařilo načíst. Objednávky jsou dostupné.');}
 let adminCategory=null;
 function adminCategories(){
  const container=$('manageProducts');
