@@ -2,7 +2,7 @@ import {createClient} from 'https://esm.sh/@supabase/supabase-js@2';
 import {URL,KEY} from './config.js';
 const $=id=>document.getElementById(id), db=createClient(URL,KEY), money=n=>Number(n).toLocaleString('cs-CZ')+' $';let user,role,products=[],basket=new Map(),settings={};
 const msg=t=>$('msg').textContent=t||'', el=(tag,t)=>{const e=document.createElement(tag);e.textContent=t;return e}, btn=(t,f)=>{const e=el('button',t);e.type='button';e.onclick=()=>run(f);return e}, run=async f=>{try{msg('');await f()}catch(e){msg(e.message||String(e))}}, check=r=>{if(r.error)throw r.error;return r.data}, staff=()=>['admin','employee'].includes(role);
-async function page(p){if(p==='admin'&&!staff())return;document.querySelectorAll('main>section').forEach(e=>e.hidden=e.id!==p);if(p==='orders')await orders();if(p==='admin')await admin();if(p==='cart')cart()}
+async function page(p){if(p==='admin'&&!staff())return;if(p==='stats'&&role!=='admin')return;document.querySelectorAll('main>section').forEach(e=>e.hidden=e.id!==p);if(p==='orders')await orders();if(p==='admin')await admin();if(p==='cart')cart();if(p==='stats')await statistics()}
 document.querySelectorAll('[data-page]').forEach(e=>e.onclick=()=>run(()=>page(e.dataset.page)));
 async function load(){products=check(await db.from('products').select('*').order('name'));settings=check(await db.from('shop_settings').select('*').single());$('announcement').textContent=settings.announcement;render();cart()}
 let selectedCategory='all';
@@ -52,7 +52,7 @@ async function saveProfile(name,company,phone){
 async function session(){
  user=(await db.auth.getSession()).data.session?.user;
  const profile=user?check(await db.from('profiles').select('role,full_name,company_name,phone').eq('id',user.id).single()):null;
- role=profile?.role||null;
+ role=profile?.role||null;$('statsNav').hidden=role!=='admin';if(role!=='admin'){$('stats').hidden=true;$('statsContent').replaceChildren();}
  $('session').textContent=user?'Přihlášeno: '+user.email:'';
  $('auth').hidden=!!user;$('logout').hidden=!user;$('profileForm').hidden=!user;$('adminNav').hidden=!staff();if(!staff())$('admin').hidden=true;
  const f=$('profileForm').elements;
@@ -79,3 +79,27 @@ function renderAdminProducts(){adminCategories();$('manageProducts').replaceChil
 async function admin(){$('owner').hidden=role!=='admin';if(role!=='admin')return;await load();renderAdminProducts();$('settings').elements.accepting.checked=settings.accepting_orders;$('settings').elements.announcement.value=settings.announcement;$('users').replaceChildren();for(const u of check(await db.from('profiles').select('*'))){const a=el('article',u.full_name+' · '+u.role);if(u.role!=='admin')a.append(btn(u.role==='employee'?'Nastavit zákazníka':'Nastavit zaměstnance',async()=>{check(await db.rpc('set_user_role',{p_user_id:u.id,p_role:u.role==='employee'?'customer':'employee'}));await admin()}));$('users').append(a)}}
 $('productForm').onsubmit=e=>{e.preventDefault();run(async()=>{const f=new FormData(e.target);check(await db.from('products').insert({name:f.get('name'),category:f.get('category'),price:Number(f.get('price'))}));e.target.reset();await admin()})};$('settings').onsubmit=e=>{e.preventDefault();run(async()=>{check(await db.from('shop_settings').update({accepting_orders:e.target.elements.accepting.checked,announcement:e.target.elements.announcement.value}).eq('id',1));await admin();msg('Uloženo')})};
 run(async()=>{if(KEY==='VLOZ_PUBLISHABLE_KEY')throw Error('Nejdříve nastavte veřejný klíč v config.js.');await session();await load()});
+
+async function statsAll(table,columns){const all=[];let offset=0;while(true){const batch=check(await db.from(table).select(columns).order('id').range(offset,offset+499));all.push(...batch);if(batch.length<500)return all;offset+=batch.length;}}
+async function statistics(){
+ if(role!=='admin')return;
+ const root=$('statsContent');root.replaceChildren(el('p','Načítám statistiky…'));
+ try{
+ const [rows,profiles]=await Promise.all([statsAll('orders','id,customer_id,status,total_price,created_at,order_items(product_name,quantity,subtotal)'),statsAll('profiles','id,company_name,role')]);
+ if(role!=='admin')return;
+ const delivered=rows.filter(o=>o.status==='delivered'), sum=a=>a.reduce((s,o)=>s+Number(o.total_price||0),0);
+ const dateKey=d=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Prague',year:'numeric',month:'2-digit',day:'2-digit'}).format(d);
+ const today=dateKey(new Date()), base=new Date(today+'T12:00:00Z'), shift=n=>{const d=new Date(base);d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}, week=shift(-((base.getUTCDay()+6)%7)), month=today.slice(0,7);
+ const day=o=>dateKey(new Date(o.created_at));
+ root.replaceChildren(el('p','Tržby pouze z doručených objednávek, podle data vytvoření (čas ČR). Týden od pondělí.'));
+ const grid=el('div','');grid.className='stats-grid';
+ for(const [label,value] of [['Celkové tržby',money(sum(delivered))],['Dnes',money(sum(delivered.filter(o=>day(o)===today)))],['Tento týden',money(sum(delivered.filter(o=>day(o)>=week&&day(o)<=today)))],['Tento měsíc',money(sum(delivered.filter(o=>day(o).startsWith(month))))],['Všechny objednávky',rows.length],['Aktivní',rows.filter(o=>!['delivered','cancelled'].includes(o.status)).length],['Doručené',delivered.length],['Zrušené',rows.filter(o=>o.status==='cancelled').length],['Registrovaní zákazníci',profiles.filter(p=>p.role==='customer').length]]){const a=el('article',''),v=el('div',value);v.className='stats-value';a.append(el('small',label),v);grid.append(a)}root.append(grid);
+ const companies=new Map(profiles.map(p=>[p.id,p.company_name?.trim()||'Bez podniku'])), byCompany=new Map(), byProduct=new Map(), counts=new Map();
+ for(const o of rows){const name=companies.get(o.customer_id)||'Bez podniku';counts.set(name,(counts.get(name)||0)+1);}
+ for(const o of delivered){const name=companies.get(o.customer_id)||'Bez podniku';byCompany.set(name,(byCompany.get(name)||0)+Number(o.total_price||0));for(const i of o.order_items||[]){byProduct.set(i.product_name,(byProduct.get(i.product_name)||0)+Number(i.quantity||0));}}
+ function bars(title,entries,format){const a=el('article','');a.append(el('h3',title));const max=Math.max(1,...entries.map(x=>x[1]));for(const [name,value] of entries){const r=el('div','');r.className='stats-row';const bar=el('div',''),fill=el('span','');bar.className='stats-bar';fill.style.width=Math.max(0,value/max*100)+'%';bar.append(fill);r.append(el('p',name+' · '+format(value)),bar);a.append(r)}if(!entries.length)a.append(el('p','Zatím žádná data.'));root.append(a)}
+ const sorted=m=>[...m].sort((a,b)=>b[1]-a[1]);
+ bars('Vývoj tržeb – posledních 14 dní',Array.from({length:14},(_,i)=>{const d=shift(i-13);return [d.split('-').reverse().join('.'),sum(delivered.filter(o=>day(o)===d))]}),money);
+ bars('Tržby podle podniků',sorted(byCompany),money);bars('Objednávky podle podniků',sorted(counts),n=>n+' objednávek');bars('Nejprodávanější suroviny – TOP 10',sorted(byProduct).slice(0,10),n=>n.toLocaleString('cs-CZ')+' ks');
+ }catch(e){root.replaceChildren(el('p','Statistiky se nepodařilo načíst.'));throw e;}
+}
